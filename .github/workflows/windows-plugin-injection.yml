@@ -1,0 +1,88 @@
+name: Windows plugin injection
+on:
+  push:
+    branches: [ci/windows-plugin-injection]
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.repository == 'thearyanag/hermes-agent'
+    name: Windows x64 / ${{ matrix.label }}
+    runs-on: windows-2025
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: previous
+            revision: 522f937c28998d2cb46fde0e800f9460e33501bd
+            expected: '11 tests passed, 0 failed, 7 skipped'
+          - label: current
+            revision: 8da5eae8515f26e37e2c6beb6324a9fbbc58ca14
+            expected: '18 tests passed, 0 failed (100% complete)'
+    defaults:
+      run:
+        shell: bash
+    env:
+      REVISION: ${{ matrix.revision }}
+      LABEL: ${{ matrix.label }}
+      EXPECTED: ${{ matrix.expected }}
+      TEST_FILE: tests/gateway/test_plugin_retired_local_injection.py
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+        with:
+          ref: ${{ matrix.revision }}
+          persist-credentials: false
+      - name: Verify exact checkout
+        run: |
+          set -euo pipefail
+          git log -1 --format='%H %s'
+          test "$(git rev-parse HEAD)" = "$REVISION"
+          test "$RUNNER_OS" = Windows
+          test "$RUNNER_ARCH" = X64
+      - uses: ./.github/actions/setup-pm
+        with:
+          test-environment: 'true'
+          extras: '[]'
+          cache: 'false'
+          cache-python: 'false'
+      - name: Check Windows CI discovery
+        run: |
+          set -euo pipefail
+          python -c "import platform,sys; print(platform.platform(), sys.version); assert sys.platform == 'win32'"
+          python scripts/ci/list_os_marked_tests.py --skip-integration-modules windows > "$RUNNER_TEMP/selected.txt"
+          selected=no
+          if tr -d '\r' < "$RUNNER_TEMP/selected.txt" | grep -Fx "$TEST_FILE"; then selected=yes; fi
+          echo "Windows selector includes this file: $selected" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [[ "$LABEL" == current ]]; then test "$selected" = yes; else test "$selected" = no; fi
+      - name: Run unchanged regression file
+        run: |
+          set -euo pipefail
+          git diff --exit-code HEAD --
+          flags=()
+          if [[ "$LABEL" == current ]]; then flags+=(--fail-on-skip); fi
+          bash scripts/run_tests.sh "$TEST_FILE" --file-retries 0 -j 1 "${flags[@]}" -- -v --tb=short 2>&1 | tee "$RUNNER_TEMP/suite.log"
+          grep -F "=== Summary: 1 files, $EXPECTED" "$RUNNER_TEMP/suite.log" | tee -a "$GITHUB_STEP_SUMMARY"
+          git diff --exit-code HEAD --
+      - name: Diagnostic only / expose the old SIGINT failure
+        if: matrix.label == 'previous'
+        run: |
+          set -euo pipefail
+          # The old test is skipped on Windows. Lift only its marker in this disposable checkout.
+          trap 'git restore -- "$TEST_FILE"' EXIT
+          python - <<'PY'
+          from pathlib import Path
+          import os
+          p = Path(os.environ['TEST_FILE'])
+          marker = b'@pytest.mark.platforms("posix")'
+          src = p.read_bytes()
+          assert src.count(marker) == 2
+          p.write_bytes(src.replace(marker, b'@pytest.mark.platforms("any")', 1))
+          PY
+          git diff -- "$TEST_FILE"
+          if bash scripts/run_tests.sh "$TEST_FILE" --file-retries 0 -j 1 -- -k 'False-gui' -v --tb=short 2>&1 | tee "$RUNNER_TEMP/diagnostic.log"; then
+            echo 'Old shutdown unexpectedly succeeded.'; exit 1
+          fi
+          grep -F 'ValueError: Unsupported signal: 2' "$RUNNER_TEMP/diagnostic.log"
+          grep -F '1 failed' "$RUNNER_TEMP/diagnostic.log"
+          echo 'Separate diagnostic: lifting the old POSIX gate reproduced the unsupported SIGINT error in the Desktop case.' >> "$GITHUB_STEP_SUMMARY"
