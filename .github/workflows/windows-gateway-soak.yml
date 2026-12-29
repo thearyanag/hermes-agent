@@ -1,0 +1,106 @@
+name: Windows gateway SQLite 4h soak
+on:
+  push:
+    branches: [ci/windows-gateway-soak]
+permissions:
+  contents: read
+jobs:
+  exercise:
+    if: github.repository == 'thearyanag/hermes-agent'
+    name: ${{ matrix.variant }} / 4h
+    runs-on: windows-2025
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: base
+            sha: 7bad718d5d1807d07bd7d621263c4503cd8d77ca
+          - variant: patched
+            sha: 57f6b5962c355c59f7e1fe7217e7bcab948a0ee9
+    env:
+      TARGET_REV: ${{ matrix.sha }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+        with:
+          persist-credentials: false
+      - name: Stage external driver
+        run: |
+          mkdir -p "$RUNNER_TEMP/load" "$RUNNER_TEMP/results"
+          cp soak.py probe_plugin.py scan.py evidence.ps1 capture.py receiver.pub "$RUNNER_TEMP/load/"
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+        with:
+          repository: NousResearch/hermes-agent
+          ref: ${{ matrix.sha }}
+          persist-credentials: false
+      - name: Verify exact upstream revision
+        run: |
+          set -euo pipefail
+          git log -1 --format='%H %s'
+          test "$(git rev-parse HEAD)" = "$TARGET_REV"
+          test "$RUNNER_OS" = Windows
+          test "$RUNNER_ARCH" = X64
+          echo "$TARGET_REV" > "$RUNNER_TEMP/results/commit.txt"
+      - uses: ./.github/actions/setup-pm
+        with:
+          test-environment: 'true'
+          extras: '[]'
+          cache: 'false'
+          cache-python: 'false'
+      - name: Enable Python minidumps on this temporary runner
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'private/dumps'
+          New-Item -ItemType Directory -Path $dir -Force | Out-Null
+          $key = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\python.exe'
+          New-Item -Path $key -Force | Out-Null
+          New-ItemProperty $key -Name DumpFolder -Value $dir -PropertyType ExpandString -Force | Out-Null
+          New-ItemProperty $key -Name DumpType -Value 1 -PropertyType DWord -Force | Out-Null
+          New-ItemProperty $key -Name DumpCount -Value 3 -PropertyType DWord -Force | Out-Null
+          $settings = Get-ItemProperty $key
+          if ($settings.DumpFolder -ne $dir -or $settings.DumpType -ne 1 -or $settings.DumpCount -ne 3) { throw 'WER settings mismatch' }
+      - name: Verify kernel, gateway, plugin and evidence packaging
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          python -B -X faulthandler -u "$RUNNER_TEMP/load/soak.py" --seconds 30 --profiles 2 --seed-mb 8 --out "$RUNNER_TEMP/preflight/results" 2> "$RUNNER_TEMP/private/driver.stderr"
+          python -B "$RUNNER_TEMP/load/capture.py" seal "$RUNNER_TEMP/preflight"
+          cp "$RUNNER_TEMP/preflight/results/events.jsonl" "$RUNNER_TEMP/results/preflight.jsonl"
+      - name: Run 14400 seconds of gateway traffic with stock locks
+        timeout-minutes: 270
+        run: |
+          set -euo pipefail
+          python -B -X faulthandler -u "$RUNNER_TEMP/load/soak.py" --seconds 14400 --profiles 10 --seed-mb 900 --out "$RUNNER_TEMP/results" 2>> "$RUNNER_TEMP/private/driver.stderr"
+          git diff --exit-code HEAD --
+      - name: Match Windows application errors to test processes
+        if: always()
+        shell: pwsh
+        run: |
+          & (Join-Path $env:RUNNER_TEMP 'load/evidence.ps1')
+      - name: Encrypt Python traces, logs and any native dumps
+        if: always()
+        run: |
+          set -euo pipefail
+          python -B "$RUNNER_TEMP/load/capture.py" seal "$RUNNER_TEMP"
+          echo "### Windows gateway — $TARGET_REV" >> "$GITHUB_STEP_SUMMARY"
+          echo '~~~json' >> "$GITHUB_STEP_SUMMARY"
+          if [[ -f "$RUNNER_TEMP/results/events.jsonl" ]]; then
+            grep -E '"event": "(environment|gateway|traffic_start|traffic_end|progress|scan|kernel|stop|passed|recovery_stop)"' "$RUNNER_TEMP/results/events.jsonl" | tail -9 >> "$GITHUB_STEP_SUMMARY" || true
+          fi
+          cat "$RUNNER_TEMP/results/bundle.json" >> "$GITHUB_STEP_SUMMARY"
+          echo >> "$GITHUB_STEP_SUMMARY"
+          echo '~~~' >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: windows-4h-${{ matrix.variant }}
+          path: |
+            ${{ runner.temp }}/results/commit.txt
+            ${{ runner.temp }}/results/*.json
+            ${{ runner.temp }}/results/*.jsonl
+            ${{ runner.temp }}/results/diagnostics.enc
+          retention-days: 14
+          if-no-files-found: error
