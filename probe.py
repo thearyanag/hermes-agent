@@ -9,6 +9,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 parser = argparse.ArgumentParser()
 parser.add_argument("--seconds", type=int, default=180)
+parser.add_argument("--seed-mb", type=int, default=0)
 parser.add_argument("--profiles", type=int, default=6)
 parser.add_argument("--mode", choices=["gateway","plugin","stores"], default="plugin")
 parser.add_argument("--out",type=Path,required=True)
@@ -71,6 +72,27 @@ def stores():
         runs.close()
     emit("stores",cycles=cycles,operations=sum(cycles)*4,db=[stats(home/name) for name in ("responses.db","runs.db")])
 
+def seed_history(target):
+    """Grow only the disposable primary profile through the real message store."""
+    from persistence_assembly import open_persistence, profile_scope
+    from persistence.conversation.messages import NewMessage
+    from tests.fixtures.storage_seed import seed_session
+    path=home/"state.db"
+    with contextlib.closing(open_persistence(profile_scope(home=home))) as store:
+        sid=seed_session(store,"history-probe","cli",archived=True)
+        content="probe history read only " * 20000
+        n=0
+        with contextlib.closing(sqlite3.connect(path.as_uri()+"?mode=ro",uri=True)) as reader:
+            while True:
+                size=reader.execute("PRAGMA page_size").fetchone()[0]*reader.execute("PRAGMA page_count").fetchone()[0]
+                if size>=target*1000000:
+                    break
+                assert n<4096
+                store.messages.append_batch(sid,[NewMessage("tool",str(i)+" "+content,tool_name="fixture") for i in range(n,n+16)])
+                n+=16
+        store.sessions.end(sid,"closed")
+    emit("seeded",size=size,messages=n)
+
 def setup(peer):
     url=f"http://127.0.0.1:{peer.server_port}/v1"
     env=child_env()
@@ -88,6 +110,8 @@ def setup(peer):
             shutil.copyfile(HERE/"probe_plugin.py",p/"__init__.py")
             config["plugins"]["enabled"]=["load-probe"]
         (h/"config.yaml").write_text(json.dumps(config),encoding="utf8")
+    if args.seed_mb:
+        seed_history(args.seed_mb)
     (home/"scripts").mkdir()
     shutil.copyfile(HERE/"scan.py",home/"scripts"/"scan.py")
     subprocess.run([sys.executable,"-c","from cron.jobs import create_job; create_job(None,'every 1m',name='probe-scan',script='scan.py',no_agent=True,deliver='local',jitter_seconds=0)"],env=env,check=True,timeout=40)
@@ -163,7 +187,7 @@ def traffic(proc,desc,homes,peer):
         emit("traffic_end",turns=counts,counts=dict(counters),requests=len(peer.requests))
         return started,time.time(),sessions,counts
 
-def verify(homes,traffic_result):
+def verify(homes,traffic_result,gateway_pid):
     start,end,sessions,counts=traffic_result
     for i,h in enumerate(homes):
         results=stats(h/"state.db")
@@ -178,6 +202,7 @@ def verify(homes,traffic_result):
             with contextlib.closing(sqlite3.connect(path.as_uri()+"?mode=ro",uri=True)) as db:
                 events,threads=db.execute("SELECT count(*),count(distinct tid) FROM events WHERE ts BETWEEN ? AND ?",(start,end)).fetchone()
                 assert events>0 and threads>1,(i,events,threads)
+                assert {r[0] for r in db.execute("SELECT DISTINCT pid FROM events")}=={gateway_pid}
                 results.update(plugin_events=events,plugin_threads=threads,plugin_pids=[r[0] for r in db.execute("SELECT DISTINCT pid FROM events")])
         emit("profile",profile=i,**results)
     scans=[json.loads(l) for l in (home/"scan.jsonl").read_text().splitlines()] if (home/"scan.jsonl").exists() else []
@@ -213,7 +238,7 @@ def gateway():
                     code=planned_stop(home,proc,desc)
                     emit("stop",exit_code=code)
                     assert code==0
-        verify(homes,result)
+        verify(homes,result,desc['pid'])
     except BaseException:
         emit("failure",exit_code=proc.poll() if proc else None)
         for path in (home/"restart.log",home/"logs"/"gateway.log"):

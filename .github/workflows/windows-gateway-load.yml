@@ -58,7 +58,7 @@ jobs:
           set -euo pipefail
           duration=180
           if [[ "$MODE" == stores ]]; then duration=60; fi
-          python -B -X faulthandler -u "$RUNNER_TEMP/load/probe.py" --mode "$MODE" --seconds "$duration" --profiles 6 --out "$RUNNER_TEMP/results"
+          python -B -X faulthandler -u "$RUNNER_TEMP/load/probe.py" --mode "$MODE" --seconds "$duration" --profiles 6 --seed-mb 882 --out "$RUNNER_TEMP/results"
           git diff --exit-code HEAD --
       - name: Match Windows application errors to test processes
         if: always()
