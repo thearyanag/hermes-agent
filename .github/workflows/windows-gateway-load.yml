@@ -1,0 +1,73 @@
+name: Windows gateway SQLite comparison
+on:
+  push:
+    branches: [ci/windows-gateway-load]
+permissions:
+  contents: read
+jobs:
+  exercise:
+    if: github.repository == 'thearyanag/hermes-agent'
+    name: ${{ matrix.variant }} / ${{ matrix.mode }}
+    runs-on: windows-2025
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [base, patched]
+        mode: [gateway, plugin, stores]
+        include:
+          - variant: base
+            sha: 7bad718d5d1807d07bd7d621263c4503cd8d77ca
+          - variant: patched
+            sha: 57f6b5962c355c59f7e1fe7217e7bcab948a0ee9
+    env:
+      TARGET_REV: ${{ matrix.sha }}
+      MODE: ${{ matrix.mode }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+        with:
+          persist-credentials: false
+      - name: Stage external driver
+        run: |
+          mkdir -p "$RUNNER_TEMP/load" "$RUNNER_TEMP/results"
+          cp probe.py probe_plugin.py scan.py evidence.ps1 "$RUNNER_TEMP/load/"
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+        with:
+          repository: NousResearch/hermes-agent
+          ref: ${{ matrix.sha }}
+          persist-credentials: false
+      - name: Verify exact upstream revision
+        run: |
+          set -euo pipefail
+          git log -1 --format='%H %s'
+          test "$(git rev-parse HEAD)" = "$TARGET_REV"
+          test "$RUNNER_OS" = Windows
+          test "$RUNNER_ARCH" = X64
+          echo "$TARGET_REV" > "$RUNNER_TEMP/results/commit.txt"
+      - uses: ./.github/actions/setup-pm
+        with:
+          test-environment: 'true'
+          extras: '[]'
+          cache: 'false'
+          cache-python: 'false'
+      - name: Run bounded load with stock locks
+        run: |
+          set -euo pipefail
+          duration=180
+          if [[ "$MODE" == stores ]]; then duration=60; fi
+          python -B -X faulthandler -u "$RUNNER_TEMP/load/probe.py" --mode "$MODE" --seconds "$duration" --profiles 6 --out "$RUNNER_TEMP/results"
+          git diff --exit-code HEAD --
+      - name: Match Windows application errors to test processes
+        if: always()
+        shell: pwsh
+        run: |
+          & (Join-Path $env:RUNNER_TEMP 'load/evidence.ps1')
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: ${{ matrix.variant }}-${{ matrix.mode }}
+          path: ${{ runner.temp }}/results/
+          retention-days: 14
