@@ -13,3 +13,7 @@ For the next 120 seconds, six profiles change titles while the watcher checks re
 | no-cache | Turn off prepared statement caching on new holder connections |
 
 The two controls apply in memory and isolate hypotheses. Neither is a proposed product change. Compare completed operations, integrity results and Windows application errors. An assertion failure, deadline or setup failure alone does not count as a native crash. Private diagnostics, including any runner-generated minidump, are encrypted before upload.
+
+## Earlier shutdown timing
+
+The separate checkout workflow pauses the watcher before it borrows a connection. Four trials close and reopen a profile at that point. Four controls keep the owner open. It records the first room lookup, subsequent retries with a fresh service, and a final check with the signature cache cleared. It compares the reported revision with a pinned upstream revision. The trace records handled exceptions, so inspect the trial events even when CI succeeds.

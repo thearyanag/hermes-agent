@@ -2,6 +2,7 @@ name: Windows watcher lifecycle
 on:
   push:
     branches: [ci/windows-watcher-174433]
+    paths: ['watcher.py']
 permissions:
   contents: read
 jobs:
