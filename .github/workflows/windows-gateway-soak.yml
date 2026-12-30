@@ -3,17 +3,11 @@ on:
   push:
     branches: [ci/windows-gateway-soak]
   workflow_dispatch:
-    inputs:
-      target:
-        description: Commit to exercise
-        type: choice
-        options: [v1.1.1, base, patched]
-        default: v1.1.1
 permissions:
   contents: read
 jobs:
   exercise:
-    if: github.repository == 'thearyanag/hermes-agent' && (github.event_name == 'push' || matrix.target == inputs.target)
+    if: github.repository == 'thearyanag/hermes-agent'
     name: ${{ matrix.target }} / 4h
     runs-on: windows-2025
     timeout-minutes: 300
