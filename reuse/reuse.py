@@ -209,6 +209,39 @@ def guards():
     emit("isolation",missing_untouched=True,another_profile_fresh=True)
 
 
+def foreground_capacity():
+    """Hold seven reader leases. A foreground caller must still get the eighth."""
+    home = root / 'pressure'
+    with closing(seed(home,'sample')) as st:
+        holder=raw_holder(st)
+        cap=holder._read_budget.stats()['cap']
+        ready=threading.Barrier(cap)
+        stop=threading.Event()
+        def occupy():
+            with holder._read_ctx(pooled_only=True) as conn:
+                assert conn is not None
+                ready.wait(15)
+                assert stop.wait(15)
+        def foreground():
+            with holder._read_ctx(pooled_only=True) as conn:
+                return conn is not None
+        with ThreadPoolExecutor(cap) as pool:
+            tasks=[pool.submit(occupy) for _ in range(cap-1)]
+            try:
+                ready.wait(15)
+                assert pool.submit(foreground).result(5)
+                for mode, watch in [('stock',stock),('pool',pa.open_session_watch)]:
+                    with watch(home/'state.db',patience_s=.05) as reader:
+                        assert reader.session_projection_revision()
+                        used=holder._read_budget.stats()['in_use']
+                        acquired=pool.submit(foreground).result(5)
+                        emit('headroom',mode=mode,cap=cap,used=used,immediate_foreground=acquired)
+                        assert acquired and used==cap-1
+            finally:
+                stop.set()
+                for f in tasks:
+                    f.result()
+
 def during_shutdown(forced):
     home=root/('forced' if forced else 'final-release')
     path=home/'state.db'
@@ -369,6 +402,7 @@ def concurrent():
 emit('environment',os=platform.platform(),python=sys.version.split()[0],sqlite=sqlite3.sqlite_version)
 lifecycle()
 guards()
+foreground_capacity()
 during_shutdown(False)
 during_shutdown(True)
 benchmark(False)

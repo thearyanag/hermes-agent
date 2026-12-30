@@ -56,7 +56,7 @@
      "open_profile_repair",
      "open_store_admin",
      "profile_scope",
-@@ -338,6 +339,66 @@
+@@ -338,6 +339,73 @@
  
      with Persistence(scope, read_only=True, bind=bind, release=release) as handle:
          yield handle
@@ -91,14 +91,21 @@
 +        def current():
 +            return (not holder._read_conns_closed and not holder._db_replaced and not holder._db_corrupt
 +                    and holder._db_file_identity == key and _registry.wal_active_on(path, key)
-+                    and stat_db_file_identity(path) == key and not holder._wal_generation_was_lost())
++                    and not holder._db_file_was_replaced() and not holder._wal_generation_was_lost())
 +
++        # A watcher never takes the last available foreground slot at admission.
++        # The second check also covers a competing checkout during admission.
++        budget = holder._read_budget.stats()
++        if budget["in_use"] >= budget["cap"] - 1:
++            yield None
++            return
 +        if (holder._pinned_read_conn() is not None or getattr(holder._thread_read_conn, "conn", None) is not None
 +                or not current() or _provider_for_home(path.parent) != "sqlite"):
 +            yield None
 +            return
 +        with holder._read_ctx_gen(reopen=False, pooled_only=True, idle_only=True) as conn:
-+            if conn is None or conn.in_transaction or not current():
++            if (conn is None or conn.in_transaction or not current()
++                    or holder._read_budget.stats()["in_use"] >= budget["cap"]):
 +                yield None
 +                return
 +            scope = profile_scope(home=path.parent)
