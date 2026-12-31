@@ -36,7 +36,8 @@ jobs:
       - name: Stage external driver
         run: |
           mkdir -p "$RUNNER_TEMP/load" "$RUNNER_TEMP/results"
-          cp exact/compare.py exact/report.py exact/suite.txt exact/session-watcher.patch evidence.ps1 capture.py receiver.pub "$RUNNER_TEMP/load/"
+          git show HEAD:exact/session-watcher.patch > "$RUNNER_TEMP/load/session-watcher.patch"
+          cp exact/compare.py exact/report.py exact/suite.txt evidence.ps1 capture.py receiver.pub "$RUNNER_TEMP/load/"
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
         with:
           repository: NousResearch/hermes-agent
@@ -73,7 +74,9 @@ jobs:
         run: |
           set -euo pipefail
           file="$RUNNER_TEMP/load/session-watcher.patch"
-          actual=$(sha256sum "$file" | cut -c1-64)
+          actual=$(sha256sum < "$file" | cut -c1-64)
+          echo "Patch SHA-256 $actual"
+          echo "Initial tree $(git write-tree)"
           test "$actual" = "$PATCH_SHA"
           git diff --exit-code HEAD --
           git apply --check --index "$file"
@@ -82,6 +85,7 @@ jobs:
             git diff --cached --check
             git diff --cached --stat
           fi
+          echo "Testing tree $(git write-tree)"
           test "$(git write-tree)" = "$EXPECTED_TREE"
           git diff --exit-code --
           printf '%s\n' "$ARM" "$TARGET_REV" "$actual" "$EXPECTED_TREE" | tee "$RUNNER_TEMP/results/identity.txt"
@@ -111,6 +115,7 @@ jobs:
         if: ${{ !cancelled() && steps.verified.outcome == 'success' }}
         run: |
           set -euo pipefail
+          echo "Testing tree $(git write-tree)"
           test "$(git write-tree)" = "$EXPECTED_TREE"
           git diff --exit-code --
           python -B "$RUNNER_TEMP/load/report.py"
