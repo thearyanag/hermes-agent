@@ -1,0 +1,187 @@
+name: Windows exact watcher suite and timing repeats
+on:
+  push:
+    branches: [ci/windows-watcher-174433]
+    paths: ['.github/workflows/windows-exact-followup.yml']
+permissions:
+  contents: read
+jobs:
+  exercise:
+    if: github.repository == 'thearyanag/hermes-agent'
+    name: Watcher / ${{ matrix.arm }}
+    runs-on: windows-2025
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arm: baseline
+            tree: 0a1ee2e4524fe4a78afe9c7839947b9a573cbf47
+          - arm: patched
+            tree: ace0ded2fa5f77ef1b1ecbf4eae43a0b43273626
+          - arm: timing
+            tree: 0a1ee2e4524fe4a78afe9c7839947b9a573cbf47
+    env:
+      ARM: ${{ matrix.arm }}
+      TARGET_REV: 262d66c481ea8557fd00ebbe062d6593c7fbed30
+      EXPECTED_TREE: ${{ matrix.tree }}
+      PATCH_SHA: f3fc82a33d63881e3b432d0fd2629b6b0f075f7ddcaeda36cae83ae02884acb6
+      HERMES_TEST_WORKERS: '4'
+      HERMES_TEST_FILE_RETRIES: '0'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+        with:
+          persist-credentials: false
+      - name: Stage external driver
+        run: |
+          mkdir -p "$RUNNER_TEMP/load" "$RUNNER_TEMP/results"
+          git show HEAD:exact/session-watcher.patch > "$RUNNER_TEMP/load/session-watcher.patch"
+          cp exact/compare.py exact/report.py exact/suite.txt evidence.ps1 capture.py receiver.pub "$RUNNER_TEMP/load/"
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+        with:
+          repository: NousResearch/hermes-agent
+          ref: ${{ env.TARGET_REV }}
+          persist-credentials: false
+      - name: Verify exact upstream revision
+        run: |
+          set -euo pipefail
+          git log -1 --format='%H %s'
+          test "$(git rev-parse HEAD)" = "$TARGET_REV"
+          test "$RUNNER_OS" = Windows
+          test "$RUNNER_ARCH" = X64
+          echo "$TARGET_REV" > "$RUNNER_TEMP/results/commit.txt"
+      - uses: ./.github/actions/setup-pm
+        with:
+          test-environment: 'true'
+          extras: '[]'
+          cache: 'false'
+          cache-python: 'false'
+      - name: Enable Python minidumps on this temporary runner
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'private/dumps'
+          New-Item -ItemType Directory -Path $dir -Force | Out-Null
+          $key = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\python.exe'
+          New-Item -Path $key -Force | Out-Null
+          New-ItemProperty $key -Name DumpFolder -Value $dir -PropertyType ExpandString -Force | Out-Null
+          New-ItemProperty $key -Name DumpType -Value 1 -PropertyType DWord -Force | Out-Null
+          New-ItemProperty $key -Name DumpCount -Value 3 -PropertyType DWord -Force | Out-Null
+          $settings = Get-ItemProperty $key
+          if ($settings.DumpFolder -ne $dir -or $settings.DumpType -ne 1 -or $settings.DumpCount -ne 3) { throw 'WER settings mismatch' }
+      - name: Verify patch bytes and complete source tree
+        id: verified
+        run: |
+          set -euo pipefail
+          file="$RUNNER_TEMP/load/session-watcher.patch"
+          actual=$(sha256sum < "$file" | cut -c1-64)
+          echo "Patch SHA-256 $actual"
+          echo "Initial tree $(git write-tree)"
+          test "$actual" = "$PATCH_SHA"
+          git diff --exit-code HEAD --
+          git apply --check --index "$file"
+          if [[ "$ARM" == patched ]]; then
+            git apply --index "$file"
+            git diff --cached --check
+            git diff --cached --stat
+          fi
+          echo "Testing tree $(git write-tree)"
+          test "$(git write-tree)" = "$EXPECTED_TREE"
+          git diff --exit-code --
+          printf '%s\n' "$ARM" "$TARGET_REV" "$actual" "$EXPECTED_TREE" | tee "$RUNNER_TEMP/results/identity.txt"
+      - name: Alternate the exact pool timeout test on this runner
+        if: matrix.arm == 'timing'
+        timeout-minutes: 22
+        run: |
+          set -euo pipefail
+          file="$RUNNER_TEMP/load/session-watcher.patch"
+          target=test_a_wait_that_runs_out_and_takes_the_writer_is_counted
+          for i in {1..12}; do
+            order=(baseline patched)
+            if ((i % 2 == 0)); then order=(patched baseline); fi
+            for arm in "${order[@]}"; do
+              expect="$EXPECTED_TREE"
+              if [[ "$arm" == patched ]]; then
+                git apply --index "$file"
+                expect=ace0ded2fa5f77ef1b1ecbf4eae43a0b43273626
+              fi
+              test "$(git write-tree)" = "$expect"
+              git diff --exit-code --
+              result=0
+              export HERMES_TEST_JUNIT_XML="$RUNNER_TEMP/report.xml"
+              scripts/run_tests.sh tests/persistence_sqlite/core/test_read_pool_stats.py -k "$target" --tb=short || result=$?
+              python - "$i" "$arm" "$target" "$result" <<'PY_STAMP'
+          import sys, os, json, re
+          from pathlib import Path
+          from xml.etree import ElementTree
+          i, arm, target, rc = sys.argv[1:]
+          base = Path(os.environ["RUNNER_TEMP"])
+          found = list(ElementTree.parse(base / "report.xml").iter("testcase"))
+          assert len(found)==1 and found[0].get("name")==target
+          er=found[0].find("failure")
+          assert found[0].find("error") is None and found[0].find("skipped") is None
+          assert int(rc) == int(er is not None)
+          message='' if er is None else ' '.join(er.itertext())
+          values=re.findall(r'assert ([0-9.]+) >= 0[.]05',message)
+          row=dict(pair=int(i),arm=arm,passed=er is None,actual_s=float(values[0]) if values else None)
+          print(json.dumps(row))
+          with (base/"results"/"timing.jsonl").open("a") as out:
+              print(json.dumps(row),file=out)
+          PY_STAMP
+              if [[ "$arm" == patched ]]; then git apply -R --index "$file"; fi
+              test "$(git write-tree)" = "$EXPECTED_TREE"
+            done
+          done
+          python - <<'PY_TIMING'
+          from pathlib import Path
+          import os,json
+          rows=list(map(json.loads,(Path(os.environ['RUNNER_TEMP'])/'results/timing.jsonl').read_text().splitlines()))
+          assert len(rows)==24
+          for arm in ('baseline','patched'):
+              tests=[r for r in rows if r['arm']==arm]
+              print(arm, sum(q['passed'] for q in tests),'passed of',len(tests))
+          assert all(q['passed'] for q in rows), 'At least one timing trial failed. See timing.jsonl for all trials.'
+          PY_TIMING
+      - name: Run the same 26-file regression suite
+        if: ${{ !cancelled() && matrix.arm != 'timing' && steps.verified.outcome == 'success' }}
+        timeout-minutes: 23
+        env:
+          HERMES_TEST_FILE_TIMEOUT: '1100'
+          HERMES_TEST_JUNIT_XML: ${{ runner.temp }}/report.xml
+        run: |
+          set -euo pipefail
+          mapfile -t cases < "$RUNNER_TEMP/load/suite.txt"
+          test "${#cases[@]}" = 26
+          scripts/run_tests.sh "${cases[@]}" --tb=short
+      - name: Export individual test outcomes and recheck the tree
+        if: ${{ !cancelled() && matrix.arm != 'timing' && steps.verified.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          echo "Testing tree $(git write-tree)"
+          test "$(git write-tree)" = "$EXPECTED_TREE"
+          git diff --exit-code --
+          python -B "$RUNNER_TEMP/load/report.py"
+      - name: Match Windows application errors to test processes
+        if: always()
+        shell: pwsh
+        run: |
+          & (Join-Path $env:RUNNER_TEMP 'load/evidence.ps1')
+      - name: Encrypt Python traces, logs and any native dumps
+        if: always()
+        run: |
+          set -euo pipefail
+          python -B "$RUNNER_TEMP/load/capture.py" seal "$RUNNER_TEMP"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: watcher-followup-${{ matrix.arm }}
+          path: |
+            ${{ runner.temp }}/results/commit.txt
+            ${{ runner.temp }}/results/identity.txt
+            ${{ runner.temp }}/results/*.json
+            ${{ runner.temp }}/results/*.jsonl
+            ${{ runner.temp }}/results/diagnostics.enc
+          retention-days: 14
+          if-no-files-found: error
