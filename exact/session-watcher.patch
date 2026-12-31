@@ -1,0 +1,418 @@
+diff --git a/persistence/sqlite/_holder.py b/persistence/sqlite/_holder.py
+index 7713678e..2fab3da8 100644
+--- a/persistence/sqlite/_holder.py
++++ b/persistence/sqlite/_holder.py
+@@ -725,11 +725,16 @@ class StoreHolder:
+             return None
+         return conn
+ 
+-    def _evict_one_idle_read_conn(self) -> bool:
+-        """Close one idle pooled connection (a peer on the same file wants its permit); never a live one."""
++    def _take_idle_read_conn(self) -> Optional[sqlite3.Connection]:
+         try:
+-            conn = self._read_pool.get_nowait()
++            return self._read_pool.get_nowait()
+         except queue.Empty:
++            return None
++
++    def _evict_one_idle_read_conn(self) -> bool:
++        """Close one idle pooled connection (a peer on the same file wants its permit); never a live one."""
++        conn = self._take_idle_read_conn()
++        if conn is None:
+             return False
+         self._close_read_conn(conn)
+         return True
+@@ -749,11 +754,7 @@ class StoreHolder:
+         if not self._wal_active or self.read_only:
+             return None
+         gen = _readpool.slot_generation()
+-        try:
+-            return self._read_pool.get_nowait()
+-        except queue.Empty:
+-            pass
+-        conn = self._get_read_conn(warn=False)
++        conn = self._take_idle_read_conn() or self._get_read_conn(warn=False)
+         if conn is not None:
+             return conn
+         with self._read_conns_lock:
+@@ -775,12 +776,7 @@ class StoreHolder:
+                         if self._read_conns_closed:
+                             return None
+                     gen = _readpool.slot_generation()
+-                    try:
+-                        conn = self._read_pool.get_nowait()
+-                        return conn
+-                    except queue.Empty:
+-                        pass
+-                    conn = self._get_read_conn(warn=False)
++                    conn = self._take_idle_read_conn() or self._get_read_conn(warn=False)
+                     if conn is not None:
+                         return conn
+                     # If the retry hit a SQLite open error (backoff) or fd-headroom ceiling, degrade
+@@ -845,9 +841,13 @@ class StoreHolder:
+             # permits == maxsize, load-bearing if they drift): surplus.
+             self._close_read_conn(conn)
+ 
++    def _idle_reader(self) -> AbstractContextManager[Optional[sqlite3.Connection]]:
++        """The normal lease and return protocol, but never open a reader or take the writer."""
++        return self._read_ctx_gen(reopen=False, pooled_only=True, idle_only=True)
++
+     @contextmanager
+     def _read_ctx_gen(self, *, reopen: bool = True, pooled_only: bool = False,
+-                      pooled_wait: bool = False) -> Generator[Optional[sqlite3.Connection], None, None]:
++                      pooled_wait: bool = False, idle_only: bool = False) -> Generator[Optional[sqlite3.Connection], None, None]:
+         check_storage_io("read")
+         pinned = self._pinned_read_conn()
+         if pinned is not None:
+@@ -864,7 +864,9 @@ class StoreHolder:
+                 self._release_thread_read_conn()
+             return
+         self._log_reopen_notice("read")
+-        if pooled_only and not pooled_wait:
++        if idle_only:
++            conn = self._take_idle_read_conn()
++        elif pooled_only and not pooled_wait:
+             self._thread_read_conn.no_wait = True
+             try:
+                 conn = self._checkout_read_conn()
+diff --git a/persistence/sqlite/_registry.py b/persistence/sqlite/_registry.py
+index a380cea5..4fd91258 100644
+--- a/persistence/sqlite/_registry.py
++++ b/persistence/sqlite/_registry.py
+@@ -527,8 +527,8 @@ def live_shared_session_dbs() -> list[StoreHolder]:
+ 
+ 
+ @contextlib.contextmanager
+-def borrow_live_shared_session_dbs() -> Generator[list[StoreHolder], None, None]:
+-    """Borrow live handles with registry references pinned for the whole block.
++def borrow_live_shared_session_dbs(*, only: Optional[Path] = None) -> Generator[list[StoreHolder], None, None]:
++    """Pin live handles for the block, optionally just the one at a canonical path.
+ 
+     Maintenance must not operate on the unowned snapshot returned by
+     :func:`live_shared_session_dbs`: the last real owner could otherwise
+@@ -537,9 +537,8 @@ def borrow_live_shared_session_dbs() -> Generator[list[StoreHolder], None, None]
+     the ``finally`` block releases it even when maintenance raises.
+     """
+     with _lock:
+-        borrowed_generations = [
+-            generation for generation in _generations.values() if not generation.retired
+-        ]
++        candidates = _generations.values() if only is None else (_generations.get(only),)
++        borrowed_generations = [g for g in candidates if g is not None and not g.retired]
+         borrowed = [generation.db for generation in borrowed_generations]
+         for generation in borrowed_generations:
+             generation.refcount += 1
+@@ -550,6 +549,36 @@ def borrow_live_shared_session_dbs() -> Generator[list[StoreHolder], None, None]
+             release(db)
+ 
+ 
++def _current_wal_holder(db: StoreHolder) -> bool:
++    return (not db._read_conns_closed and not db._db_replaced and not db._db_corrupt
++            and wal_active_on(db.db_path, db._db_file_identity)
++            and not db._db_file_was_replaced() and not db._wal_generation_was_lost())
++
++
++@contextlib.contextmanager
++def borrow_watch_reader(path: Path) -> Generator[Optional[StoreHolder], None, None]:
++    """Use an idle reader only. Never inherit a caller's snapshot, wait for the pool or reopen a writer."""
++    with borrow_live_shared_session_dbs(only=path) as holders:
++        if not holders or holders[0]._read_pool.empty():
++            yield None
++            return
++        db = holders[0]
++        if (db._pinned_read_conn() is not None or getattr(db._thread_read_conn, "conn", None) is not None
++                or not db._read_budget.has_spare_capacity(needed=1) or not _current_wal_holder(db)):
++            yield None
++            return
++        # The maintenance verbs nest on this thread's lease. Check capacity again after checkout
++        # because a foreground request could have borrowed a reader in the meantime.
++        with db._idle_reader() as conn:
++            if conn is None or conn.in_transaction or not db._read_budget.has_spare_capacity(needed=0):
++                yield None
++                return
++            yield db
++            # A profile sweep can retire even a pinned generation. Let the watcher retry on its next pass.
++            if not _current_wal_holder(db):
++                raise StoreReplaced("Session store changed during a watch read")
++
++
+ def stats() -> dict[str, int]:
+     """Registry census for tests and diagnostics (no locks held long)."""
+     with _lock:
+diff --git a/persistence/sqlite/_state/readpool.py b/persistence/sqlite/_state/readpool.py
+index f4c790a0..4ca302ec 100644
+--- a/persistence/sqlite/_state/readpool.py
++++ b/persistence/sqlite/_state/readpool.py
+@@ -370,6 +370,11 @@ class _PathReadBudget:
+             self.reclaim_idle(exclude=requester) and self.permits.acquire(blocking=False)
+         )
+ 
++    def has_spare_capacity(self, *, needed: int) -> bool:
++        """Only lend to background polls when the path still has room for foreground reads."""
++        with self._lock:
++            return self._in_use + needed < _READ_POOL_MAX
++
+     def note_borrow(self) -> None:
+         """A pooled reader was handed to a read."""
+         with self._lock:
+diff --git a/persistence_assembly.py b/persistence_assembly.py
+index aa3b97d8..79cc76a7 100644
+--- a/persistence_assembly.py
++++ b/persistence_assembly.py
+@@ -21,15 +21,20 @@ import threading
+ import weakref
+ from contextlib import contextmanager
+ from pathlib import Path
+-from typing import Any, Callable, Iterator, Mapping, Optional
++from typing import TYPE_CHECKING, Any, Callable, Generator, Iterator, Mapping, Optional
+ 
+ from persistence import ProfileScope, StorageHealth
+ from persistence.core.admin import PHYSICAL_ADMIN, AdminUnsupported, ProfileRepairAdmin, StoreAdmin
+ from persistence.core.backend import PersistenceStore
+ from persistence.core.context import _canonical_dir
++from persistence.housekeeping.maintenance import SessionMaintenance
++
++if TYPE_CHECKING:
++    from persistence.sqlite._holder import StoreHolder
+ 
+ __all__ = [
+     "Persistence",
++    "SessionWatchReader",
+     "close_all_stores",
+     "close_stores_under",
+     "close_when_collected",
+@@ -39,6 +44,7 @@ __all__ = [
+     "open_persistence",
+     "open_persistence_reader",
+     "open_profile_repair",
++    "open_session_watch",
+     "open_store_admin",
+     "profile_scope",
+     "storage_health",
+@@ -340,6 +346,39 @@ def open_persistence_reader(target: str | Path, *, patience_s: Optional[float] =
+         yield handle
+ 
+ 
++def _lent_store(holder: StoreHolder) -> Persistence:
++    """A temporary handle for a holder already pinned by the registry."""
++    from persistence.sqlite import SQLiteBackend
++
++    scope = profile_scope(home=Path(holder.db_path).parent)
++    backend = SQLiteBackend.lending(scope.hermes_home_key, holder)
++    return Persistence(scope, read_only=False, bind=lambda: backend.open(scope), release=backend.close)
++
++
++class SessionWatchReader:
++    """Only the session-list reads. A borrowed store also has a writer, which must stay private."""
++
++    def __init__(self, maintenance: SessionMaintenance) -> None:
++        self.session_projection_revision = maintenance.session_projection_revision
++        self.session_projection_digest = maintenance.session_projection_digest
++        self.session_change_window = maintenance.session_change_window
++
++
++@contextmanager
++def open_session_watch(path: Path, *, patience_s: float) -> Generator[SessionWatchReader, None, None]:
++    """Read the session list on this thread with a short-lived lease on an idle local WAL reader.
++    For a cold, busy or external store, open the usual independent reader with the watcher's lock wait."""
++    from persistence.sqlite import _registry
++
++    with _registry.borrow_watch_reader(path) as holder:
++        if holder is not None and _provider_for_home(path.parent) == "sqlite":
++            with _lent_store(holder) as store:
++                yield SessionWatchReader(store.maintenance)
++            return
++    with open_persistence_reader(path, patience_s=patience_s, record_init_error=False) as reader:
++        yield SessionWatchReader(reader.maintenance)
++
++
+ @contextmanager
+ def open_long_read(db: Any, *, patience_s: Optional[float] = None) -> Iterator[Any]:
+     """A handle for one long read of ``db``'s store that leaves the store's writer free: a side read-only handle on
+@@ -445,15 +484,10 @@ def live_stores() -> Iterator[list[Persistence]]:
+     """A handle on every store this process holds open, for in-process maintenance such as the deferred search-index
+     retry. Each store stays open for the block even when its last owner releases it meanwhile; a handle acts on the
+     store as it is held and never opens it again. The handles close when the block exits."""
+-    from persistence.sqlite import SQLiteBackend, _registry
++    from persistence.sqlite import _registry
+ 
+     with _registry.borrow_live_shared_session_dbs() as holders:
+-        handles = []
+-        for holder in holders:
+-            scope = profile_scope(home=Path(holder.db_path).parent)
+-            backend = SQLiteBackend.lending(scope.hermes_home_key, holder)
+-            handles.append(Persistence(scope, read_only=False, bind=lambda backend=backend, scope=scope: backend.open(scope),
+-                                       release=backend.close))
++        handles = [_lent_store(holder) for holder in holders]
+         try:
+             yield handles
+         finally:
+diff --git a/tests/persistence_sqlite/core/test_assembly.py b/tests/persistence_sqlite/core/test_assembly.py
+index 10a77ded..6233f175 100644
+--- a/tests/persistence_sqlite/core/test_assembly.py
++++ b/tests/persistence_sqlite/core/test_assembly.py
+@@ -9,7 +9,7 @@ import pytest
+ 
+ import persistence_assembly
+ from hermes_constants import get_hermes_home, hermes_home_key
+-from persistence import ProfileScope, StorageHealth, StorageProbe, StorageState, StoreUnavailable
++from persistence import ProfileScope, StorageHealth, StorageProbe, StorageState, StoreReplaced, StoreUnavailable
+ from persistence.sqlite import _registry
+ from tests.persistence_sqlite.conftest import profile_home
+ from tests.fixtures.storage_holder import raw_holder
+@@ -300,6 +300,19 @@ def test_live_stores_lends_every_open_store_and_pins_it_for_the_block():
+         assert stores == []
+ 
+ 
++@pytest.mark.requires_wal
++def test_watch_read_discarded_when_profile_is_closed_mid_poll():
++    home = profile_home("alpha")
++    scope = persistence_assembly.profile_scope(home=home)
++    with persistence_assembly.open_persistence(scope, eager=True) as owner:
++        assert owner.maintenance.session_projection_revision() is not None
++        with pytest.raises(StoreReplaced):
++            with persistence_assembly.open_session_watch(home / "state.db", patience_s=0.05) as reader:
++                assert reader.session_projection_revision() is not None
++                assert persistence_assembly.close_stores_under(home) == 1
++        assert _registry.stats()["total_refcounts"] == 0
++
++
+ def test_a_lent_handle_never_opens_its_store_again():
+     home = profile_home("alpha")
+     with persistence_assembly.open_persistence(persistence_assembly.profile_scope(home=home)) as owner:
+diff --git a/tests/tui_gateway/test_change_watcher_sessions.py b/tests/tui_gateway/test_change_watcher_sessions.py
+index f5dbc94b..429b2a1a 100644
+--- a/tests/tui_gateway/test_change_watcher_sessions.py
++++ b/tests/tui_gateway/test_change_watcher_sessions.py
+@@ -2,10 +2,20 @@ from __future__ import annotations
+ 
+ import os
+ import sqlite3
++import threading
+ import time
++from concurrent.futures import ThreadPoolExecutor
+ from contextlib import closing
+ 
++import pytest
++
++from hermes_cli.sqlite_safe_read import has_live_connection
++from persistence_assembly import open_persistence, profile_scope
++from tests.fixtures.storage_holder import count_reader_opens, raw_holder
++from tests.fixtures.storage_seed import seed_session
+ from tui_gateway import server
++from tui_gateway.change_notice_log import read_session_fingerprints
++from tui_gateway.change_watcher import _session_rows_sig
+ 
+ 
+ def _seed_store(path):
+@@ -84,7 +94,6 @@ def test_sessions_signature_sees_a_commit_inside_the_same_mtime_tick(tmp_path, m
+ 
+ 
+ def test_current_store_notifies_on_committed_list_changes_without_scanning_history(tmp_path, monkeypatch):
+-    from persistence_assembly import open_persistence, profile_scope
+     from persistence.sqlite.housekeeping.maintenance import SQLiteSessionMaintenance
+ 
+     def count_digest(self, **kwargs):
+@@ -140,3 +149,58 @@ def test_sessions_signature_sees_a_commit_in_a_linked_store_while_its_writer_sta
+         assert server._sessions_sig() == before
+         writer.execute("UPDATE sessions SET title = 'Second' WHERE id = 'session-1'")
+         assert server._sessions_sig() != before
++
++
++@pytest.mark.requires_wal
++def test_session_watch_borrows_an_idle_reader_and_releases_it_with_the_owner(tmp_path, monkeypatch):
++    """Both the signature and the delta read can use one warm reader, even across threads."""
++    path = tmp_path / "state.db"
++    opens = count_reader_opens(monkeypatch)
++    with open_persistence(profile_scope(home=tmp_path), eager=True) as store:
++        seed_session(store, "chat", "cli", title="Before")
++        assert store.sessions.get_title("chat") == "Before"
++        with ThreadPoolExecutor(1) as worker:
++            before, _ = worker.submit(_session_rows_sig, path, None).result(timeout=10)
++            previous = worker.submit(read_session_fingerprints, path).result(timeout=10)
++            store.sessions.set_title("chat", "After")
++            after, _ = worker.submit(_session_rows_sig, path, None).result(timeout=10)
++            current = worker.submit(read_session_fingerprints, path).result(timeout=10)
++        assert before != after
++        assert previous and current and previous["chat"] != current["chat"]
++        assert opens == []
++
++    # The watcher neither owns the store nor keeps a private connection between polls.
++    assert not has_live_connection(path)
++    assert _session_rows_sig(path, None)[0] == after
++    assert opens == [path]
++
++
++@pytest.mark.requires_wal
++def test_session_watch_leaves_the_last_reader_for_foreground_work(tmp_path, monkeypatch):
++    """When the other slots are busy even a warm pool needs the ordinary independent read."""
++    path = tmp_path / "state.db"
++    with open_persistence(profile_scope(home=tmp_path), eager=True) as store:
++        seed_session(store, "chat", "cli", title="Chat")
++        holder = raw_holder(store)
++        capacity = holder._read_pool.maxsize
++        ready = threading.Barrier(capacity, timeout=10)
++        release = threading.Event()
++
++        def busy_reader():
++            with holder._read_ctx(pooled_only=True) as conn:
++                assert conn is not None
++                ready.wait()
++                assert release.wait(15)
++
++        with ThreadPoolExecutor(capacity - 1) as workers:
++            pending = [workers.submit(busy_reader) for _ in range(capacity - 1)]
++            try:
++                ready.wait()
++                assert store.sessions.get_title("chat") == "Chat"
++                opens = count_reader_opens(monkeypatch)
++                assert _session_rows_sig(path, None)[0][0] == "revision"
++                assert opens == [path]
++            finally:
++                release.set()
++            for reader in pending:
++                reader.result()
+diff --git a/tui_gateway/change_notice_log.py b/tui_gateway/change_notice_log.py
+index dfca73e5..c94e83d5 100644
+--- a/tui_gateway/change_notice_log.py
++++ b/tui_gateway/change_notice_log.py
+@@ -100,12 +100,12 @@ def _read_session_window(
+ ) -> SessionChangeWindow | None:
+     if db_path is None or not db_path.is_file():
+         return SessionChangeWindow({}, {}, False)
+-    from persistence_assembly import open_persistence_reader
++    from persistence_assembly import open_session_watch
+ 
+     try:
+         # A failed watch read is this module's own fallback, never the process's store diagnostic.
+-        with open_persistence_reader(db_path, patience_s=busy_timeout_s, record_init_error=False) as store:
+-            return store.maintenance.session_change_window(
++        with open_session_watch(db_path, patience_s=busy_timeout_s) as reader:
++            return reader.session_change_window(
+                 max_rows=max_rows, named_ids=tracked_ids, since_revision=since_revision,
+                 max_outside=MAX_DELTA_SESSION_IDS, touched_only=touched_only,
+                 busy_timeout_s=busy_timeout_s,
+diff --git a/tui_gateway/change_watcher.py b/tui_gateway/change_watcher.py
+index fa632070..ef4d1376 100644
+--- a/tui_gateway/change_watcher.py
++++ b/tui_gateway/change_watcher.py
+@@ -523,15 +523,15 @@ def _db_content_sig(db_path: Path, cache: dict, read, *, fallback=lambda mtime:
+ 
+ 
+ def _session_rows_sig(db_path: Path, mtime):
+-    from persistence_assembly import open_persistence_reader
++    from persistence_assembly import open_session_watch
+ 
+-    with open_persistence_reader(db_path, patience_s=_WATCH_READ_TIMEOUT_S, record_init_error=False) as persistence:
+-        revision = persistence.maintenance.session_projection_revision(busy_timeout_s=_WATCH_READ_TIMEOUT_S)
++    with open_session_watch(db_path, patience_s=_WATCH_READ_TIMEOUT_S) as reader:
++        revision = reader.session_projection_revision(busy_timeout_s=_WATCH_READ_TIMEOUT_S)
+         if revision is not None:
+             # A revision counts commits, not content: a restored or swapped-in store can tie it, so the
+             # file's identity is part of what it means.
+             return ("revision", _db_identity(db_path), revision), False
+-        projection = persistence.maintenance.session_projection_digest(busy_timeout_s=_WATCH_READ_TIMEOUT_S)
++        projection = reader.session_projection_digest(busy_timeout_s=_WATCH_READ_TIMEOUT_S)
+     if projection is None:
+         # A state.db without a readable sessions table (foreign schema, legacy or transient file): keep
+         # the old mtime contract so any move still wakes the sidebar instead of silently never broadcasting.
