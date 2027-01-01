@@ -1,0 +1,54 @@
+name: Windows gateway fault log
+on:
+  push:
+    branches: [ci/windows-faulthandler]
+permissions:
+  contents: read
+jobs:
+  persistence:
+    if: github.repository == 'thearyanag/hermes-agent'
+    runs-on: windows-2025
+    timeout-minutes: 15
+    name: Windows x64 / ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: baseline
+            repository: NousResearch/hermes-agent
+            revision: c6c65b32a9747dedcefcceb6b261fa38e7d1073e
+    env:
+      REVISION: ${{ matrix.revision }}
+      LABEL: ${{ matrix.label }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+        with:
+          persist-credentials: false
+      - name: Keep the diagnostic outside the Hermes checkout
+        run: cp check_persistence.py "$RUNNER_TEMP/check_persistence.py"
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+        with:
+          repository: ${{ matrix.repository }}
+          ref: ${{ matrix.revision }}
+          persist-credentials: false
+      - name: Verify exact checkout and platform
+        run: |
+          set -euo pipefail
+          git log -1 --format='%H %s'
+          test "$(git rev-parse HEAD)" = "$REVISION"
+          test "$RUNNER_OS/$RUNNER_ARCH" = Windows/X64
+      - uses: ./.github/actions/setup-pm
+        with:
+          test-environment: 'true'
+          extras: '[]'
+          cache: 'false'
+          cache-python: 'false'
+      - name: Check fatal trace routing in five disposable children
+        run: |
+          set -euo pipefail
+          git diff --exit-code HEAD --
+          python "$RUNNER_TEMP/check_persistence.py" "$LABEL"
+          git diff --exit-code HEAD --
