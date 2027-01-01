@@ -18,7 +18,7 @@ def check_child():
 
     case = sys.argv[2]
     root = Path(os.environ["HERMES_HOME"])
-    logs = root / "logs"
+    logs = root / ("blocked-log-dir" if case == "blocked" else "logs")
     if case == "blocked":
         logs.write_text("not a directory")
     if case == "missing":
@@ -61,7 +61,9 @@ def observe(case, root):
                                  stdout=stdio, stderr=stdio)
     marker = root / "ready.json"
     if not marker.is_file():
-        raise RuntimeError(f"{case}: child exited {ret.returncode} before handler check")
+        error = root / "stdio.log"
+        kind = error.read_text(errors="replace").strip().splitlines()[-1].split(":")[0] if error.is_file() and error.stat().st_size else "no stderr"
+        raise RuntimeError(f"{case}: child exited {ret.returncode} before handler check ({kind[:75]})")
     info = json.loads(marker.read_text())
     def captured(path):
         body = path.read_bytes() if path.is_file() else b""
