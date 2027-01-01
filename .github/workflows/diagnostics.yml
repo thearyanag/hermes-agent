@@ -15,9 +15,12 @@ jobs:
       matrix:
         include:
           - label: baseline
-            repository: NousResearch/hermes-agent
             revision: c6c65b32a9747dedcefcceb6b261fa38e7d1073e
+          - label: fixed
+            revision: 996b2c323b14e8a85b67974cc580d8159f3e684c
     env:
+      FIXED: 996b2c323b14e8a85b67974cc580d8159f3e684c
+      TEST_FILE: tests/gateway/test_faulthandler_no_stderr.py
       REVISION: ${{ matrix.revision }}
       LABEL: ${{ matrix.label }}
     defaults:
@@ -31,12 +34,14 @@ jobs:
         run: cp check_persistence.py "$RUNNER_TEMP/check_persistence.py"
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
         with:
-          repository: ${{ matrix.repository }}
-          ref: ${{ matrix.revision }}
+          ref: ${{ env.FIXED }}
+          fetch-depth: 2
           persist-credentials: false
       - name: Verify exact checkout and platform
         run: |
           set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$FIXED"
+          git switch --detach "$REVISION"
           git log -1 --format='%H %s'
           test "$(git rev-parse HEAD)" = "$REVISION"
           test "$RUNNER_OS/$RUNNER_ARCH" = Windows/X64
@@ -47,8 +52,41 @@ jobs:
           cache: 'false'
           cache-python: 'false'
       - name: Check fatal trace routing in five disposable children
+        id: probe
         run: |
           set -euo pipefail
           git diff --exit-code HEAD --
           python "$RUNNER_TEMP/check_persistence.py" "$LABEL"
           git diff --exit-code HEAD --
+      - name: Run Windows launcher and restart tests on the original tree
+        run: |
+          set -euo pipefail
+          bash scripts/run_tests.sh tests/hermes_cli/test_gateway_windows_launcher_wait.py tests/hermes_cli/test_gateway_windows_restart_marker.py tests/hermes_cli/test_gateway_windows_startup_restart.py --file-retries 0 -j 2 --fail-on-skip -- -m platforms -v --tb=short 2>&1 | tee "$RUNNER_TEMP/related.log"
+          grep '=== Summary:' "$RUNNER_TEMP/related.log" >> "$GITHUB_STEP_SUMMARY"
+          git diff --exit-code HEAD --
+      - name: Run the same fault log tests on both revisions
+        if: ${{ !cancelled() && steps.probe.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          if [[ "$LABEL" == baseline ]]; then
+            test "$(git rev-parse "$FIXED^")" = "$REVISION"
+            trap 'git restore -- "$TEST_FILE"' EXIT
+            git restore --source="$FIXED" -- "$TEST_FILE"
+            test "$(git diff --name-only HEAD)" = "$TEST_FILE"
+          fi
+          git diff --exit-code "$FIXED" -- "$TEST_FILE"
+          python scripts/ci/list_os_marked_tests.py --skip-integration-modules windows > "$RUNNER_TEMP/selected.txt"
+          tr -d '\r' < "$RUNNER_TEMP/selected.txt" | grep -Fx "$TEST_FILE"
+          log="$RUNNER_TEMP/regression.log"
+          rc=0
+          bash scripts/run_tests.sh "$TEST_FILE" --file-retries 0 -j 1 --fail-on-skip -- -k test_windows_fatal_trace_destination -v --tb=short 2>&1 | tee "$log" || rc=$?
+          if [[ "$LABEL" == baseline ]]; then
+            test "$rc" = 1
+            grep -F 'Missing detached gateway fault trace' "$log"
+            grep -F '2 tests passed, 1 failed' "$log"
+            echo 'Expected failure reproduced. Only the detached case with a writable log failed on the parent with the updated test file.' >> "$GITHUB_STEP_SUMMARY"
+          else
+            test "$rc" = 0
+            grep -F '3 tests passed, 0 failed (100% complete)' "$log" | tee -a "$GITHUB_STEP_SUMMARY"
+            git diff --exit-code HEAD --
+          fi
