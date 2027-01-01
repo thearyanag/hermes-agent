@@ -15,27 +15,30 @@ jobs:
       matrix:
         include:
           - label: previous
-            revision: 522f937c28998d2cb46fde0e800f9460e33501bd
-            expected: '11 tests passed, 0 failed, 7 skipped'
-          - label: current
             revision: 8da5eae8515f26e37e2c6beb6324a9fbbc58ca14
             expected: '18 tests passed, 0 failed (100% complete)'
+          - label: current
+            revision: e9d9f2faf3e034fa53515459a2daa45633d3d92d
+            expected: '19 tests passed, 0 failed (100% complete)'
     defaults:
       run:
         shell: bash
     env:
       REVISION: ${{ matrix.revision }}
-      LABEL: ${{ matrix.label }}
+      FIXED: e9d9f2faf3e034fa53515459a2daa45633d3d92d
       EXPECTED: ${{ matrix.expected }}
       TEST_FILE: tests/gateway/test_plugin_retired_local_injection.py
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
         with:
-          ref: ${{ matrix.revision }}
+          ref: ${{ env.FIXED }}
+          fetch-depth: 2
           persist-credentials: false
       - name: Verify exact checkout
         run: |
           set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$FIXED"
+          git switch --detach "$REVISION"
           git log -1 --format='%H %s'
           test "$(git rev-parse HEAD)" = "$REVISION"
           test "$RUNNER_OS" = Windows
@@ -54,35 +57,27 @@ jobs:
           selected=no
           if tr -d '\r' < "$RUNNER_TEMP/selected.txt" | grep -Fx "$TEST_FILE"; then selected=yes; fi
           echo "Windows selector includes this file: $selected" | tee -a "$GITHUB_STEP_SUMMARY"
-          if [[ "$LABEL" == current ]]; then test "$selected" = yes; else test "$selected" = no; fi
+          test "$selected" = yes
       - name: Run unchanged regression file
         run: |
           set -euo pipefail
           git diff --exit-code HEAD --
-          flags=()
-          if [[ "$LABEL" == current ]]; then flags+=(--fail-on-skip); fi
-          bash scripts/run_tests.sh "$TEST_FILE" --file-retries 0 -j 1 "${flags[@]}" -- -v --tb=short 2>&1 | tee "$RUNNER_TEMP/suite.log"
+          bash scripts/run_tests.sh "$TEST_FILE" --file-retries 0 -j 1 --fail-on-skip -- -v --tb=short 2>&1 | tee "$RUNNER_TEMP/suite.log"
           grep -F "=== Summary: 1 files, $EXPECTED" "$RUNNER_TEMP/suite.log" | tee -a "$GITHUB_STEP_SUMMARY"
           git diff --exit-code HEAD --
-      - name: Diagnostic only / expose the old SIGINT failure
+      - name: Reproduce missing idle cleanup on the parent with only the new test
         if: matrix.label == 'previous'
         run: |
           set -euo pipefail
-          # The old test is skipped on Windows. Lift only its marker in this disposable checkout.
+          test "$(git rev-parse "$FIXED^")" = "$REVISION"
           trap 'git restore -- "$TEST_FILE"' EXIT
-          python - <<'PY'
-          from pathlib import Path
-          import os
-          p = Path(os.environ['TEST_FILE'])
-          marker = b'@pytest.mark.platforms("posix")'
-          src = p.read_bytes()
-          assert src.count(marker) == 2
-          p.write_bytes(src.replace(marker, b'@pytest.mark.platforms("any")', 1))
-          PY
-          git diff -- "$TEST_FILE"
-          if bash scripts/run_tests.sh "$TEST_FILE" --file-retries 0 -j 1 -- -k 'False-gui' -v --tb=short 2>&1 | tee "$RUNNER_TEMP/diagnostic.log"; then
-            echo 'Old shutdown unexpectedly succeeded.'; exit 1
+          git restore --source="$FIXED" -- "$TEST_FILE"
+          test "$(git diff --name-only HEAD)" = "$TEST_FILE"
+          log="$RUNNER_TEMP/diagnostic.log"
+          if bash scripts/run_tests.sh "$TEST_FILE" --file-retries 0 -j 1 --fail-on-skip -- -k test_plugin_wake_retires_again_without_a_viewer -v --tb=short 2>&1 | tee "$log"; then
+            echo "Expected the fresh-authority case to fail on the parent."; exit 1
           fi
-          grep -F 'ValueError: Unsupported signal: 2' "$RUNNER_TEMP/diagnostic.log"
-          grep -F '1 failed' "$RUNNER_TEMP/diagnostic.log"
-          echo 'Separate diagnostic: lifting the old POSIX gate reproduced the unsupported SIGINT error in the Desktop case.' >> "$GITHUB_STEP_SUMMARY"
+          grep -F 'test_plugin_wake_retires_again_without_a_viewer[True]' "$log"
+          grep -F 'timed out after 5s waiting for the restored conversation to retire after the turn' "$log"
+          grep -F '1 failed, 1 passed' "$log"
+          echo 'With the new test only, the parent delivered the turn but missed cleanup after restart. Same-owner cleanup passed.' >> "$GITHUB_STEP_SUMMARY"
